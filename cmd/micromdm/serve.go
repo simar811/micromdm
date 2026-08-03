@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -411,18 +410,53 @@ func serveOptions(
 	return serveOpts
 }
 
+// boltBackup serves a consistent snapshot of the BoltDB file.
+// The snapshot is written to a temporary file on local disk and only then
+// streamed to the client.
 func boltBackup(db *bolt.DB) http.HandlerFunc {
+	// Allow only one backup at a time
+	sem := make(chan struct{}, 1)
+
 	return func(w http.ResponseWriter, r *http.Request) {
-		err := db.View(func(tx *bolt.Tx) error {
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Disposition", `attachment; filename="micromdm.db"`)
-			w.Header().Set("Content-Length", strconv.Itoa(int(tx.Size())))
-			_, err := tx.WriteTo(w)
-			return err
-		})
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			http.Error(w, "a backup is already in progress", http.StatusConflict)
+			return
+		}
+
+		f, err := os.CreateTemp(filepath.Dir(db.Path()), "micromdm-backup-*.db")
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+
+		if err := db.View(func(tx *bolt.Tx) error {
+			_, err := tx.WriteTo(f)
+			return err
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		info, err := f.Stat()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="micromdm.db"`)
+		// ServeContent sets Content-Length and honors Range requests, so an
+		// interrupted download can be resumed instead of restarted.
+		http.ServeContent(w, r, "micromdm.db", info.ModTime(), f)
 	}
 }
 
